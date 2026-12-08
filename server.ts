@@ -1,4 +1,5 @@
 import express, { Request, Response, NextFunction } from "express";
+import crypto from "node:crypto";
 import cookieParser from "cookie-parser";
 import cors from "cors";
 import path from "path";
@@ -779,6 +780,72 @@ const DEFAULT_CONTENT: Record<string, any> = {
 };
 
 const contentStore = new Map<string, any>(Object.entries(DEFAULT_CONTENT));
+const mediaBlobCache = new Map<string, { mimeType: string; buffer: Buffer }>();
+let contentHydratedFromDb = false;
+let cachedContentJson: string | null = null;
+const cachedNewsJson: Record<string, string> = {};
+
+function invalidateContentCache() {
+  cachedContentJson = null;
+}
+
+function invalidateNewsCache() {
+  delete cachedNewsJson.pub;
+  delete cachedNewsJson.all;
+}
+
+async function externalizeBase64InValue(value: any, db: Db | null, depth = 0): Promise<any> {
+  if (depth > 10 || value === null || value === undefined) return value;
+
+  if (typeof value === "string") {
+    if (value.length > 2048 && value.startsWith("data:image/")) {
+      const matches = value.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (matches && matches.length === 3) {
+        try {
+          const mimeType = matches[1];
+          const buffer = Buffer.from(matches[2], "base64");
+          if (buffer.length > 0) {
+            const hash = crypto.createHash("sha256").update(buffer).digest("hex").slice(0, 20);
+            const blobId = `blob-${hash}`;
+            if (!mediaBlobCache.has(blobId)) {
+              if (mediaBlobCache.size >= 500) {
+                const oldestKey = mediaBlobCache.keys().next().value;
+                if (oldestKey) mediaBlobCache.delete(oldestKey);
+              }
+              mediaBlobCache.set(blobId, { mimeType, buffer });
+            }
+            if (db) {
+              db.collection("media_blobs")
+                .updateOne(
+                  { _id: blobId as any },
+                  { $setOnInsert: { mimeType, data: buffer, created_at: new Date() } },
+                  { upsert: true }
+                )
+                .catch(() => {});
+            }
+            return `/api/images/${blobId}`;
+          }
+        } catch {
+          return value;
+        }
+      }
+    }
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return Promise.all(value.map((item) => externalizeBase64InValue(item, db, depth + 1)));
+  }
+
+  if (typeof value === "object" && !(value instanceof Date) && !Buffer.isBuffer(value)) {
+    const entries = await Promise.all(
+      Object.entries(value).map(async ([k, v]) => [k, await externalizeBase64InValue(v, db, depth + 1)])
+    );
+    return Object.fromEntries(entries);
+  }
+
+  return value;
+}
 
 // Auth Helpers
 function createToken(username: string): string {
@@ -2427,24 +2494,37 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
   // News
   apiRouter.get("/news", async (req, res) => {
     const onlyPublished = req.query.only_published !== "false";
+    const cacheKey = onlyPublished ? "pub" : "all";
+    if (cachedNewsJson[cacheKey]) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+      return res.send(cachedNewsJson[cacheKey]);
+    }
+
     const db = await getDb();
     if (db) {
       try {
         const query = onlyPublished ? { published: { $ne: false } } : {};
         const docs = await db.collection("news").find(query).sort({ created_at: -1 }).toArray();
         if (docs.length > 0) {
-          const mapped = docs.map((d: any) => ({
-            id: d.id || d._id?.toString(),
-            title: d.title || "",
-            excerpt: d.excerpt || "",
-            body: d.body || "",
-            tag: d.tag || "General",
-            date: d.date || "",
-            cover_image: d.cover_image || "",
-            published: d.published !== false,
-            created_at: d.created_at || new Date().toISOString(),
-          }));
-          return res.json(mapped);
+          const mapped = await Promise.all(
+            docs.map(async (d: any) => ({
+              id: d.id || d._id?.toString(),
+              title: d.title || "",
+              excerpt: d.excerpt || "",
+              body: d.body || "",
+              tag: d.tag || "General",
+              date: d.date || "",
+              cover_image: await externalizeBase64InValue(d.cover_image || "", db),
+              published: d.published !== false,
+              created_at: d.created_at || new Date().toISOString(),
+            }))
+          );
+          const payload = JSON.stringify(mapped);
+          cachedNewsJson[cacheKey] = payload;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+          return res.send(payload);
         }
       } catch (err) {
         console.error("[MongoDB] Get news error:", err);
@@ -2482,6 +2562,8 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
 
   apiRouter.post("/news", requireAdmin, async (req, res) => {
     const { title, excerpt, body, tag, date, cover_image, published } = req.body || {};
+    const db = await getDb();
+    const cleanCover = await externalizeBase64InValue(cover_image || "", db);
     const item: NewsItem = {
       id: Math.random().toString(36).substring(2) + Date.now().toString(36),
       title: title || "",
@@ -2489,13 +2571,13 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
       body: body || "",
       tag: tag || "General",
       date: date || new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }),
-      cover_image: cover_image || "",
+      cover_image: cleanCover,
       published: published !== false,
       created_at: new Date().toISOString(),
     };
     newsList.unshift(item);
+    invalidateNewsCache();
 
-    const db = await getDb();
     if (db) {
       try {
         await db.collection("news").insertOne({ ...item, _id: item.id as any });
@@ -2510,6 +2592,8 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
   apiRouter.put("/news/:id", requireAdmin, async (req, res) => {
     const { id } = req.params;
     const { title, excerpt, body, tag, date, cover_image, published } = req.body || {};
+    const db = await getDb();
+    const cleanCover = cover_image !== undefined ? await externalizeBase64InValue(cover_image, db) : undefined;
     
     const item = newsList.find((n) => n.id === id);
     if (item) {
@@ -2518,11 +2602,11 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
       if (body !== undefined) item.body = body;
       if (tag !== undefined) item.tag = tag;
       if (date !== undefined) item.date = date;
-      if (cover_image !== undefined) item.cover_image = cover_image;
+      if (cleanCover !== undefined) item.cover_image = cleanCover;
       if (published !== undefined) item.published = published;
     }
+    invalidateNewsCache();
 
-    const db = await getDb();
     if (db) {
       try {
         const updateData: any = {};
@@ -2531,7 +2615,7 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
         if (body !== undefined) updateData.body = body;
         if (tag !== undefined) updateData.tag = tag;
         if (date !== undefined) updateData.date = date;
-        if (cover_image !== undefined) updateData.cover_image = cover_image;
+        if (cleanCover !== undefined) updateData.cover_image = cleanCover;
         if (published !== undefined) updateData.published = published;
         updateData.updated_at = new Date();
 
@@ -2545,7 +2629,7 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
       }
     }
 
-    res.json(item || { id, title, excerpt, body, tag, date, cover_image, published });
+    res.json(item || { id, title, excerpt, body, tag, date, cover_image: cleanCover, published });
   });
 
   apiRouter.delete("/news/:id", requireAdmin, async (req, res) => {
@@ -2554,6 +2638,7 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
     if (index !== -1) {
       newsList.splice(index, 1);
     }
+    invalidateNewsCache();
 
     const db = await getDb();
     if (db) {
@@ -2569,8 +2654,14 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
     res.json({ ok: true });
   });
 
-  // Content (reads from MongoDB Atlas or fallback default seeds)
+  // Content (reads from MongoDB with full memory caching + automatic Base64 externalization)
   apiRouter.get("/content", async (req, res) => {
+    if (contentHydratedFromDb && cachedContentJson) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+      return res.send(cachedContentJson);
+    }
+
     const result: Record<string, any> = {};
     for (const [key, val] of Object.entries(DEFAULT_CONTENT)) {
       result[key] = contentStore.has(key) ? contentStore.get(key) : JSON.parse(JSON.stringify(val));
@@ -2580,32 +2671,41 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
     }
 
     const db = await getDb();
-    if (db) {
+    if (db && !contentHydratedFromDb) {
       try {
         const docs = await db.collection("content").find({}).toArray();
         for (const doc of docs) {
           if (doc.section && doc.data !== undefined) {
-            result[doc.section] = doc.data;
-            contentStore.set(doc.section, doc.data);
+            const cleaned = await externalizeBase64InValue(doc.data, db);
+            result[doc.section] = cleaned;
+            contentStore.set(doc.section, cleaned);
           } else if (doc._id && typeof doc._id === "string" && (doc.data !== undefined || doc.value !== undefined)) {
-            const val = doc.data !== undefined ? doc.data : doc.value;
-            result[doc._id] = val;
-            contentStore.set(doc._id, val);
+            const rawVal = doc.data !== undefined ? doc.data : doc.value;
+            const cleaned = await externalizeBase64InValue(rawVal, db);
+            result[doc._id] = cleaned;
+            contentStore.set(doc._id, cleaned);
           } else if (doc.key && (doc.value !== undefined || doc.data !== undefined)) {
-            const val = doc.data !== undefined ? doc.data : doc.value;
-            result[doc.key] = val;
-            contentStore.set(doc.key, val);
+            const rawVal = doc.data !== undefined ? doc.data : doc.value;
+            const cleaned = await externalizeBase64InValue(rawVal, db);
+            result[doc.key] = cleaned;
+            contentStore.set(doc.key, cleaned);
           } else {
             for (const [k, v] of Object.entries(doc)) {
               if (k !== "_id" && k !== "updated_at" && k !== "created_at" && v !== undefined) {
-                result[k] = v;
-                contentStore.set(k, v);
+                const cleaned = await externalizeBase64InValue(v, db);
+                result[k] = cleaned;
+                contentStore.set(k, cleaned);
               }
             }
           }
         }
+        contentHydratedFromDb = true;
       } catch (err) {
         console.error("[MongoDB] Read content error:", err);
+      }
+    } else if (!db) {
+      for (const [k, v] of Object.entries(result)) {
+        result[k] = await externalizeBase64InValue(v, null);
       }
     }
 
@@ -2636,7 +2736,13 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
       });
     }
 
-    res.json(result);
+    const payload = JSON.stringify(result);
+    if (contentHydratedFromDb) {
+      cachedContentJson = payload;
+    }
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+    res.send(payload);
   });
 
   apiRouter.put("/content/:section", requireAdmin, async (req, res) => {
@@ -2644,10 +2750,12 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
     if (!(section in DEFAULT_CONTENT)) {
       return res.status(400).json({ detail: `Unknown section: ${section}` });
     }
-    const data = req.body?.data;
-    contentStore.set(section, data);
-
     const db = await getDb();
+    const rawData = req.body?.data;
+    const data = await externalizeBase64InValue(rawData, db);
+    contentStore.set(section, data);
+    invalidateContentCache();
+
     if (db) {
       try {
         await db.collection("content").updateOne(
@@ -2671,6 +2779,7 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
     }
     const defData = JSON.parse(JSON.stringify(DEFAULT_CONTENT[section]));
     contentStore.set(section, defData);
+    invalidateContentCache();
 
     const db = await getDb();
     if (db) {
@@ -2689,15 +2798,41 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
     res.json({ ok: true });
   });
 
-  // Media / Image endpoint to fetch images from MongoDB Atlas GridFS or collections
+  // Media / Image endpoint to fetch images from RAM cache, externalized blobs, or MongoDB GridFS
   apiRouter.get(["/images/:id", "/media/:id", "/uploads/:id", "/files/:id"], async (req, res) => {
     const { id } = req.params;
+    const normalizedBlobId = id.replace(/\.[a-z0-9]+$/i, "");
+
+    if (normalizedBlobId.startsWith("blob-")) {
+      const cached = mediaBlobCache.get(normalizedBlobId);
+      if (cached) {
+        res.setHeader("Content-Type", cached.mimeType);
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        return res.send(cached.buffer);
+      }
+    }
+
     const db = await getDb();
     if (!db) {
       return res.status(404).json({ detail: "Image not found (MongoDB not connected)" });
     }
 
     try {
+      if (normalizedBlobId.startsWith("blob-")) {
+        const blobDoc: any = await db.collection("media_blobs").findOne({ _id: normalizedBlobId as any });
+        if (blobDoc && blobDoc.data) {
+          const buf = Buffer.isBuffer(blobDoc.data)
+            ? blobDoc.data
+            : blobDoc.data.buffer
+              ? Buffer.from(blobDoc.data.buffer)
+              : Buffer.from(blobDoc.data);
+          const mimeType = blobDoc.mimeType || "image/jpeg";
+          mediaBlobCache.set(normalizedBlobId, { mimeType, buffer: buf });
+          res.setHeader("Content-Type", mimeType);
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          return res.send(buf);
+        }
+      }
       // 1. Check in collections: images, files, media, uploads, gallery
       for (const collName of ["images", "files", "media", "uploads", "photos"]) {
         try {
@@ -2800,14 +2935,19 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
         const docs = await db.collection("content").find({}).toArray();
         for (const doc of docs) {
           if (doc.section && doc.data !== undefined) {
-            contentStore.set(doc.section, doc.data);
+            contentStore.set(doc.section, await externalizeBase64InValue(doc.data, db));
           } else if (doc._id && typeof doc._id === "string" && (doc.data !== undefined || doc.value !== undefined)) {
-            contentStore.set(doc._id, doc.data !== undefined ? doc.data : doc.value);
+            const rawVal = doc.data !== undefined ? doc.data : doc.value;
+            contentStore.set(doc._id, await externalizeBase64InValue(rawVal, db));
           } else if (doc.key && (doc.value !== undefined || doc.data !== undefined)) {
-            contentStore.set(doc.key, doc.data !== undefined ? doc.data : doc.value);
+            const rawVal = doc.data !== undefined ? doc.data : doc.value;
+            contentStore.set(doc.key, await externalizeBase64InValue(rawVal, db));
           }
         }
-        console.log(`[Content] Pre-warmed ${docs.length} sections from MongoDB into memory cache`);
+        if (docs.length > 0) {
+          contentHydratedFromDb = true;
+        }
+        console.log(`[Content] Pre-warmed ${docs.length} sections (${mediaBlobCache.size} media blobs externalized)`);
       }
     } catch (err: any) {
       console.warn("[Content] Warmup note:", err?.message || err);
@@ -2844,7 +2984,8 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
       }
     } else if (!process.env.VERCEL && !process.env.AWS_LAMBDA_FUNCTION_NAME && !process.env.NOW_REGION) {
       const distPath = path.join(process.cwd(), "dist");
-      app.use(express.static(distPath));
+      app.use("/assets", express.static(path.join(distPath, "assets"), { maxAge: "1y", immutable: true }));
+      app.use(express.static(distPath, { maxAge: "1h", index: false }));
       app.get("*", (req, res) => {
         res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
         res.setHeader("Pragma", "no-cache");

@@ -1,24 +1,30 @@
-import React, { useState, useEffect, useCallback, useMemo, Component } from "react";
+import React, { useState, useEffect, useCallback, useMemo, Component, lazy, Suspense } from "react";
 import "./App.css";
 import { BrowserRouter, Routes, Route, useLocation, useNavigate, Outlet, Navigate } from "react-router-dom";
 import Navbar from "./components/Navbar";
 import Footer from "./components/Footer";
 import { Toaster } from "./components/ui/toaster";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, ShieldCheck, FileText } from "lucide-react";
 import HomePage from "./pages/HomePage";
-import FeesPage from "./pages/FeesPage";
-import CalendarPage from "./pages/CalendarPage";
-import CareersPage from "./pages/CareersPage";
-import TransportPage from "./pages/TransportPage";
-import PolicyPage from "./pages/PolicyPage";
-import AdminLogin from "./pages/AdminLogin";
-import AdminDashboard from "./pages/AdminDashboard";
-import NotFoundPage from "./pages/NotFoundPage";
 import { ContentProvider } from "./lib/ContentContext";
 import ThemeVars from "./components/ThemeVars";
 import AdminAccessHotkey from "./components/AdminAccessHotkey";
 import { getAdminPath } from "./lib/api";
-import { ShieldCheck, FileText } from "lucide-react";
+
+const FeesPage = lazy(() => import("./pages/FeesPage"));
+const CalendarPage = lazy(() => import("./pages/CalendarPage"));
+const CareersPage = lazy(() => import("./pages/CareersPage"));
+const TransportPage = lazy(() => import("./pages/TransportPage"));
+const PolicyPage = lazy(() => import("./pages/PolicyPage"));
+const AdminLogin = lazy(() => import("./pages/AdminLogin"));
+const AdminDashboard = lazy(() => import("./pages/AdminDashboard"));
+const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
+
+const PageFallback = () => (
+  <div className="min-h-[60vh] flex items-center justify-center bg-[#fbfaf6] text-[#0a3d29] text-sm font-medium">
+    Loading...
+  </div>
+);
 
 class ErrorBoundary extends Component {
   constructor(props) {
@@ -152,7 +158,8 @@ function App() {
         <ContentProvider>
           <ThemeVars />
           <BrowserRouter>
-            <Routes>
+            <Suspense fallback={<PageFallback />}>
+              <Routes>
               <Route element={<PublicLayout />}>
                 <Route path="/" element={<HomePageWrapper />} />
                 <Route path="/apply" element={<Navigate to="/#contact" replace />} />
@@ -176,7 +183,8 @@ function App() {
 
               {/* Fallback 404 for any other undefined path */}
               <Route path="*" element={<NotFoundPage />} />
-            </Routes>
+              </Routes>
+            </Suspense>
           </BrowserRouter>
         </ContentProvider>
         <Toaster />
