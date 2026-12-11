@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { useContent } from "../lib/ContentContext";
 import { MapPin, Phone, Mail, Clock, Send, Loader2 } from "lucide-react";
 import { Input } from "./ui/input";
@@ -7,27 +7,74 @@ import { Button } from "./ui/button";
 import { useToast } from "../hooks/use-toast";
 import { submitEnquiry } from "../lib/api";
 
+const GRADE_OPTIONS = [
+  "Playgroup",
+  "Nursery",
+  "LKG",
+  "UKG",
+  "Class I",
+  "Class II",
+  "Class III",
+  "Class IV",
+  "Class V",
+  "Class VI",
+  "Class VII",
+  "Class VIII",
+  "Class IX",
+  "Class X",
+  "General Enquiry",
+];
+
 const Contact = () => {
   const { content } = useContent();
   const schoolInfo = content.school_info || {};
   const { toast } = useToast();
-  const [form, setForm] = useState({ name: "", email: "", phone: "", grade: "", message: "" });
+  const [form, setForm] = useState({ name: "", email: "", phone: "", grade: "Nursery", message: "", website: "" });
   const [loading, setLoading] = useState(false);
+  const formLoadedAtRef = useRef(Date.now());
 
   const submit = async (e) => {
     e.preventDefault();
-    if (!form.name || !form.email || !form.phone) {
-      toast({ title: "Please complete required fields", description: "Name, email and phone are required." });
+    const cleanName = form.name.trim();
+    const cleanEmail = form.email.trim();
+    const cleanPhone = form.phone.trim();
+
+    if (!cleanName || !cleanEmail || !cleanPhone) {
+      toast({ title: "Please complete required fields", description: "Parent name, email and mobile number are required." });
       return;
     }
+    const digits = cleanPhone.replace(/\D/g, "");
+    const indianMobile = digits.startsWith("91") && digits.length === 12
+      ? digits.slice(2)
+      : digits.startsWith("0") && digits.length === 11
+        ? digits.slice(1)
+        : digits;
+    if (!/^[6-9]\d{9}$/.test(indianMobile) && !(cleanPhone.startsWith("+") && digits.length >= 10 && digits.length <= 15)) {
+      toast({ title: "Invalid Phone Number", description: "Please enter a valid 10-digit Indian mobile number (e.g. 9470410815)." });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      toast({ title: "Invalid Email Address", description: "Please enter a valid email address." });
+      return;
+    }
+
     setLoading(true);
     try {
-      await submitEnquiry(form);
+      await submitEnquiry({
+        name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone,
+        grade: form.grade || "Nursery",
+        message: form.message.trim(),
+        website: form.website,
+        _formTs: formLoadedAtRef.current,
+      });
       toast({
         title: "Enquiry Submitted Successfully!",
         description: "Thank you! Your enquiry has been received and routed to info@juniordpsdarbhanga.com. Our admissions desk will reach out within 24 hours.",
       });
-      setForm({ name: "", email: "", phone: "", grade: "", message: "" });
+      setForm({ name: "", email: "", phone: "", grade: "Nursery", message: "", website: "" });
+      formLoadedAtRef.current = Date.now();
     } catch (err) {
       const msg = err?.response?.data?.detail || err.message || "Something went wrong";
       toast({ title: "Could not submit enquiry", description: String(msg) });
@@ -93,6 +140,20 @@ const Contact = () => {
                 Fill in this form to apply for admission or schedule a campus visit. Enquiries are routed directly to our admissions desk (<strong className="text-[#c99f3b]">info@juniordpsdarbhanga.com</strong>).
               </p>
 
+              {/* Anti-bot honeypot field (kept invisible to real users) */}
+              <div style={{ position: "absolute", left: "-9999px", opacity: 0, pointerEvents: "none" }} aria-hidden="true">
+                <label htmlFor="jdps-website-hp">Website</label>
+                <input
+                  id="jdps-website-hp"
+                  name="website"
+                  type="text"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={form.website}
+                  onChange={(e) => setForm({ ...form, website: e.target.value })}
+                />
+              </div>
+
               <div className="mt-8 grid sm:grid-cols-2 gap-4">
                 <div>
                   <label className="text-[11px] tracking-[0.25em] uppercase text-[#c99f3b] font-semibold">Parent Name *</label>
@@ -124,12 +185,17 @@ const Contact = () => {
                 </div>
                 <div>
                   <label className="text-[11px] tracking-[0.25em] uppercase text-[#c99f3b] font-semibold">Grade Applying For</label>
-                  <Input
+                  <select
                     value={form.grade}
                     onChange={(e) => setForm({ ...form, grade: e.target.value })}
-                    className="mt-2 bg-[#fff9e6]/5 border-[#fff9e6]/15 text-[#fff9e6] placeholder:text-[#fff9e6]/40 rounded-xl h-12 focus-visible:ring-[#c99f3b]"
-                    placeholder="e.g. Class III"
-                  />
+                    className="mt-2 w-full bg-[#072e1f] border border-[#fff9e6]/15 text-[#fff9e6] rounded-xl h-12 px-3 text-sm focus:outline-none focus:ring-2 focus:ring-[#c99f3b]"
+                  >
+                    {GRADE_OPTIONS.map((g) => (
+                      <option key={g} value={g} className="bg-[#0a3d29] text-[#fff9e6]">
+                        {g}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -144,10 +210,17 @@ const Contact = () => {
                 />
               </div>
 
+              <p className="mt-4 text-[12px] text-[#fff9e6]/65 leading-relaxed">
+                By submitting this enquiry, you consent to Junior DPS Darbhanga contacting you regarding admissions in accordance with our{" "}
+                <a href="/privacy" className="text-[#c99f3b] underline hover:text-[#fff9e6]">
+                  Privacy Policy
+                </a>.
+              </p>
+
               <Button
                 type="submit"
                 disabled={loading}
-                className="mt-8 group bg-[#c99f3b] hover:bg-[#b48c2b] text-[#0a3d29] rounded-full h-12 px-8 font-semibold text-[15px] shadow-lg disabled:opacity-70"
+                className="mt-5 group bg-[#c99f3b] hover:bg-[#b48c2b] text-[#0a3d29] rounded-full h-12 px-8 font-semibold text-[15px] shadow-lg disabled:opacity-70"
               >
                 {loading ? (
                   <><Loader2 className="w-4 h-4 mr-2 animate-spin" /> Submitting…</>

@@ -166,7 +166,7 @@ export async function testZohoAccountConnection(
     secure: port === 993,
     auth: { user: mb.email, pass: password },
     logger: false,
-    tls: { rejectUnauthorized: false },
+    tls: { rejectUnauthorized: true },
     connectionTimeout: 8000,
     greetingTimeout: 8000,
   });
@@ -230,7 +230,7 @@ export async function syncSingleMailbox(
         },
         logger: false,
         tls: {
-          rejectUnauthorized: false,
+          rejectUnauthorized: true,
         },
         connectionTimeout: 8000,
         greetingTimeout: 8000,

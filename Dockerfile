@@ -16,6 +16,8 @@ COPY package*.json ./
 # Only install production runtime dependencies
 RUN npm install --omit=dev
 # Copy compiled bundles from builder
-COPY --from=builder /app/dist ./dist
+COPY --from=builder --chown=node:node /app/dist ./dist
+RUN chown -R node:node /app
+USER node
 EXPOSE 3000
 CMD ["node", "dist/server.cjs"]

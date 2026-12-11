@@ -22,9 +22,18 @@ import {
 
 
 const PORT = 3000;
-const JWT_SECRET = process.env.JWT_SECRET || "dev-secret";
+const IS_PROD = process.env.NODE_ENV === "production";
+const JWT_SECRET = (() => {
+  const s = (process.env.JWT_SECRET || "").trim();
+  if (s) return s;
+  if (IS_PROD) {
+    console.warn("[SECURITY] JWT_SECRET missing in production — generating ephemeral per-boot secret.");
+    return crypto.randomBytes(32).toString("hex");
+  }
+  return "dev-secret-local-only";
+})();
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || "admin").trim();
-const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || "admin123").trim();
+const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || (IS_PROD ? "" : "admin123")).trim();
 
 function getMongoUrl(): string {
   const raw =
@@ -57,13 +66,11 @@ async function getDb(): Promise<Db | null> {
     const envUrl = getMongoUrl();
     if (envUrl) candidateUrls.push(envUrl);
 
-    // Known production fallbacks for jdps_mongodb on Docker and host network
-    candidateUrls.push("mongodb://root:jdpsSecurePass2026@mongodb:27017/juniordps?authSource=admin");
-    candidateUrls.push("mongodb://root:jdpsSecurePass2026@jdps_mongodb:27017/juniordps?authSource=admin");
-    candidateUrls.push("mongodb://root:jdpsSecurePass2026@127.0.0.1:27017/juniordps?authSource=admin");
-    candidateUrls.push("mongodb://mongodb:27017/juniordps");
-    candidateUrls.push("mongodb://jdps_mongodb:27017/juniordps");
-    candidateUrls.push("mongodb://127.0.0.1:27017/juniordps");
+    if (!IS_PROD) {
+      candidateUrls.push("mongodb://mongodb:27017/juniordps");
+      candidateUrls.push("mongodb://jdps_mongodb:27017/juniordps");
+      candidateUrls.push("mongodb://127.0.0.1:27017/juniordps");
+    }
 
     const uniqueUrls = Array.from(new Set(candidateUrls)).filter(Boolean);
 
@@ -127,6 +134,145 @@ const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes lockout
 
 // Email OTP temporary store
 const EMAIL_OTP_CACHE = new Map<string, { code: string; expires: number }>();
+
+// Generic sliding-window IP rate limiter for public endpoints
+const IP_RATE_BUCKETS = new Map<string, number[]>();
+function checkIpRateLimit(bucket: string, ip: string, maxHits: number, windowMs: number): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const key = `${bucket}:${ip || "unknown"}`;
+  const hits = (IP_RATE_BUCKETS.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (hits.length >= maxHits) {
+    const oldest = hits[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000));
+    IP_RATE_BUCKETS.set(key, hits);
+    return { allowed: false, retryAfterSec };
+  }
+  hits.push(now);
+  IP_RATE_BUCKETS.set(key, hits);
+  if (IP_RATE_BUCKETS.size > 5000) {
+    const first = IP_RATE_BUCKETS.keys().next().value;
+    if (first) IP_RATE_BUCKETS.delete(first);
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) {
+    return fwd.split(",")[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+function escapeHtml(val: unknown): string {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizePhoneForTel(phone: unknown): string {
+  return String(phone ?? "").replace(/[^\d+]/g, "").slice(0, 16);
+}
+
+const VALID_GRADES = new Set([
+  "playgroup",
+  "pre-nursery",
+  "nursery",
+  "lkg",
+  "ukg",
+  "class i",
+  "class ii",
+  "class iii",
+  "class iv",
+  "class v",
+  "class vi",
+  "class vii",
+  "class viii",
+  "class ix",
+  "class x",
+  "other",
+  "general enquiry"
+]);
+
+function validateEnquiryPayload(body: Record<string, any>): {
+  ok: boolean;
+  honeypot?: boolean;
+  error?: string;
+  clean?: { name: string; email: string; phone: string; grade: string; message: string };
+} {
+  const hp = String(body.website || body._hp || body.company_url || "").trim();
+  if (hp.length > 0) {
+    return { ok: false, honeypot: true };
+  }
+
+  // Enforce form fill-time window (blocks direct curl bots & < 2.5s Tor Playwright bots)
+  const formTs = typeof body._formTs === "number" ? body._formTs : Number(body._formTs);
+  if (IS_PROD && (!Number.isFinite(formTs) || Date.now() - formTs < 2500 || Date.now() - formTs > 24 * 60 * 60 * 1000)) {
+    return { ok: false, error: "Please complete the enquiry form on the website and wait a moment before submitting." };
+  }
+
+  const name = String(body.name || "").trim();
+  const email = String(body.email || "").trim().toLowerCase();
+  const phone = String(body.phone || "").trim();
+  const grade = String(body.grade || "").trim();
+  const message = String(body.message || "").trim();
+
+  if (name.length < 2 || name.length > 80 || !/[A-Za-z\u0900-\u097F]{2,}/.test(name) || /https?:\/\/|www\./i.test(name)) {
+    return { ok: false, error: "Please enter a valid parent or student name." };
+  }
+
+  const digits = phone.replace(/\D/g, "");
+  const normalizedIndian = digits.startsWith("91") && digits.length === 12
+    ? digits.slice(2)
+    : digits.startsWith("0") && digits.length === 11
+      ? digits.slice(1)
+      : digits;
+  const isValidIndianMobile = /^[6-9]\d{9}$/.test(normalizedIndian);
+  const isValidIntlPhone = phone.startsWith("+") && digits.length >= 10 && digits.length <= 15;
+  if (!isValidIndianMobile && !isValidIntlPhone) {
+    return { ok: false, error: "Please enter a valid 10-digit mobile number." };
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 120) {
+    return { ok: false, error: "Please enter a valid email address." };
+  }
+  const localPart = email.split("@")[0] || "";
+  const dotCount = (localPart.match(/\./g) || []).length;
+  if (dotCount >= 5) {
+    return { ok: false, error: "Please use a standard email address without excessive dots." };
+  }
+
+  if (grade) {
+    const gradeLower = grade.toLowerCase();
+    const isKnown = VALID_GRADES.has(gradeLower);
+    const looksSimple = /^[A-Za-z0-9\s\-+()./]{1,30}$/.test(grade) && !/^[A-Za-z]{12,}$/.test(grade);
+    if (!isKnown && !looksSimple) {
+      return { ok: false, error: "Please select a valid class / grade." };
+    }
+  }
+
+  if (message.length > 1500) {
+    return { ok: false, error: "Message cannot exceed 1500 characters." };
+  }
+  const linkMatches = message.match(/https?:\/\/|www\./gi) || [];
+  if (linkMatches.length > 1) {
+    return { ok: false, error: "Links are not permitted in enquiry notes." };
+  }
+
+  return {
+    ok: true,
+    clean: {
+      name: name.replace(/\s+/g, " "),
+      email,
+      phone: isValidIndianMobile ? `+91 ${normalizedIndian}` : phone.slice(0, 20),
+      grade: grade || "Nursery",
+      message: message.replace(/[<>]/g, ""),
+    },
+  };
+}
 
 function parseDevice(userAgent: string | null | undefined): string {
   if (!userAgent) return "Unknown Device";
@@ -277,7 +423,7 @@ function getMailTransporter(mailbox: "principal" | "info" | "account" = "princip
     port,
     secure: port === 465,
     auth: { user, pass },
-    tls: { rejectUnauthorized: false },
+    tls: { rejectUnauthorized: true },
   });
 }
 
@@ -939,9 +1085,6 @@ async function verifyPassword(password: string): Promise<boolean> {
           const match = await bcrypt.compare(trimmed, doc.passwordHash);
           if (match) return true;
         }
-        if (doc.password && doc.password === trimmed) {
-          return true;
-        }
       }
     } catch {}
   }
@@ -969,20 +1112,64 @@ async function verifyPassword(password: string): Promise<boolean> {
 const app = express();
 app.set("trust proxy", 1);
 
+// Guard against malformed URI percent-encoding bot scans (prevents URIError stack traces)
+app.use((req, res, next) => {
+  try {
+    decodeURIComponent(req.path);
+  } catch {
+    return res.status(400).end();
+  }
+  next();
+});
+
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
+
+const ALLOWED_ORIGINS = new Set<string>([
+  "https://juniordpsdarbhanga.com",
+  "https://www.juniordpsdarbhanga.com",
+  ...(process.env.ALLOWED_ORIGIN
+    ? process.env.ALLOWED_ORIGIN.split(",").map((s) => s.trim()).filter(Boolean)
+    : []),
+  ...(!IS_PROD ? ["http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:5173"] : []),
+]);
+
 app.use(
   cors({
-    origin: true,
+    origin: (origin, callback) => {
+      if (!origin || ALLOWED_ORIGINS.has(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
 
 // Security Headers Middleware
 app.use((req, res, next) => {
-  res.setHeader("X-Content-Type-Options", "nosniff");
+  const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
+  if (isHttps) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader(
+    "Content-Security-Policy",
+    [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: blob: https:",
+      "frame-src https://www.openstreetmap.org",
+      "connect-src 'self' https://juniordpsdarbhanga.com https://www.juniordpsdarbhanga.com",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'self'",
+    ].join("; ")
+  );
   res.setHeader("Server", "jdps-web");
   res.removeHeader("X-Powered-By");
 
@@ -1000,11 +1187,11 @@ app.use((req, res, next) => {
   next();
 });
 
-// Dynamic robots.txt with Disallow for the secret admin path and internal endpoints
+// robots.txt (never advertise secret ADMIN_PATH)
 app.get("/robots.txt", (req, res) => {
   res.type("text/plain");
   res.send(
-    `User-agent: *\nDisallow: ${ADMIN_PATH}/\nDisallow: /admin/\nDisallow: /api/admin/\nDisallow: /api/audit-log\n\nSitemap: /sitemap.xml\n`
+    `User-agent: *\nDisallow: /admin/\nDisallow: /api/admin/\nDisallow: /api/audit-log\n\nSitemap: /sitemap.xml\n`
   );
 });
 
@@ -1047,8 +1234,8 @@ app.use((req, res, next) => {
 
 const apiRouter = express.Router();
 
-// Public discovery endpoint for client to resolve dynamic admin path
-apiRouter.get("/config/admin-path", (req, res) => {
+// Admin path discovery restricted to authenticated admin sessions
+apiRouter.get("/config/admin-path", requireAdmin, (req, res) => {
   res.json({ admin_path: ADMIN_PATH });
 });
 
@@ -1061,14 +1248,12 @@ apiRouter.get("/health", async (req, res) => {
   const db = await getDb();
   res.json({
     status: "ok",
-    version: "2026.09.06-webmail-official-mailbox-v2",
-    features: ["official-mailbox", "webmail-login", "admin-quick-access"],
     database: !!db ? "connected" : "disconnected",
     timestamp: new Date().toISOString(),
   });
 });
 
-apiRouter.get("/db-status", async (req, res) => {
+apiRouter.get("/db-status", requireAdmin, async (req, res) => {
   const url = getMongoUrl();
   const hasUrl = !!url;
   const db = await getDb();
@@ -1179,7 +1364,7 @@ const handleAdminLogin = async (req: any, res: any) => {
         maxAge: COOKIE_MAX_AGE,
         httpOnly: true,
         secure: isSecure,
-        sameSite: "lax",
+        sameSite: "strict",
         path: "/",
       });
 
@@ -1263,7 +1448,7 @@ const handleAdminLogin = async (req: any, res: any) => {
       maxAge: COOKIE_MAX_AGE,
       httpOnly: true,
       secure: isSecure,
-      sameSite: "lax",
+      sameSite: "strict",
       path: "/",
     });
 
@@ -1342,7 +1527,7 @@ apiRouter.post("/admin/2fa/verify-setup", async (req, res) => {
       maxAge: COOKIE_MAX_AGE,
       httpOnly: true,
       secure: isSecure,
-      sameSite: "lax",
+      sameSite: "strict",
       path: "/",
     });
 
@@ -1353,29 +1538,42 @@ apiRouter.post("/admin/2fa/verify-setup", async (req, res) => {
   }
 });
 
-// Send Email OTP for admin login backup (Supports Zoho SMTP + Resend fallback)
+// Send Email OTP for admin login backup (Rate-limited, crypto OTP, Zoho SMTP first)
 apiRouter.post("/admin/send-email-otp", async (req, res) => {
   try {
+    const ip = getClientIp(req);
+    const otpLimit = checkIpRateLimit("admin-otp", ip, 3, 15 * 60 * 1000);
+    if (!otpLimit.allowed) {
+      return res.status(429).json({ detail: `Too many OTP requests. Please wait ${otpLimit.retryAfterSec}s.` });
+    }
+
     const { username } = req.body || {};
     const user = (username || "").trim();
     if (!user) {
       return res.status(400).json({ detail: "Username is required." });
     }
 
+    const expectedUser = ADMIN_USERNAME.trim().toLowerCase();
+    if (user.toLowerCase() !== expectedUser && user.toLowerCase() !== "admin") {
+      // Do not enumerate admin usernames; return generic success
+      return res.json({ ok: true, message: "If the account exists, a verification code has been dispatched." });
+    }
+
     const adminEmail = (process.env.ADMIN_EMAIL || process.env.SENDER_EMAIL || "info@juniordpsdarbhanga.com").trim();
 
-    // Generate secure 6-digit numeric OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    // Generate cryptographically secure 6-digit numeric OTP
+    const otp = crypto.randomInt(100000, 1000000).toString();
     EMAIL_OTP_CACHE.set(user.toLowerCase(), {
       code: otp,
       expires: Date.now() + 10 * 60 * 1000, // 10 minutes
     });
 
     const subject = `Your Junior DPS Darbhanga Admin Login OTP: ${otp}`;
+    const safeUser = escapeHtml(user);
     const htmlBody = `
       <div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e0e0e0;border-radius:12px;">
         <h2 style="color:#0a5f3d;margin-top:0;">Junior DPS Darbhanga — Admin Login Verification</h2>
-        <p style="font-size:15px;color:#333;">A login attempt was initiated for user <strong>${user}</strong>.</p>
+        <p style="font-size:15px;color:#333;">A login attempt was initiated for user <strong>${safeUser}</strong>.</p>
         <div style="background:#f5f2ea;padding:16px;border-radius:8px;text-align:center;margin:24px 0;">
           <div style="font-size:12px;text-transform:uppercase;letter-spacing:2px;color:#666;margin-bottom:6px;">Your 6-Digit Verification Code</div>
           <div style="font-size:32px;font-weight:bold;letter-spacing:8px;color:#0a3d29;font-family:monospace;">${otp}</div>
@@ -1713,6 +1911,14 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
       timeStyle: "short",
     });
 
+    const safeName = escapeHtml(enquiry.name || "N/A");
+    const safeGrade = escapeHtml(enquiry.grade || "Not specified");
+    const safePhone = escapeHtml(enquiry.phone || "N/A");
+    const safePhoneHref = sanitizePhoneForTel(enquiry.phone);
+    const safeEmail = escapeHtml(enquiry.email || "N/A");
+    const safeMsg = escapeHtml(enquiry.message || "");
+    const safeIntro = escapeHtml(emailSettings.intro || "A parent has submitted a new admission enquiry from the school website. Details are below — please reach out within 24 hours.");
+
     const adminHtml = `
     <!DOCTYPE html>
     <html>
@@ -1727,11 +1933,11 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
           .content { padding: 26px 24px; }
           .intro { font-size: 14.5px; color: #3d5248; line-height: 1.5; margin-bottom: 20px; }
           .card { background: #f8faf8; border: 1px solid #e1e9e4; border-radius: 12px; padding: 18px; margin-bottom: 22px; }
-          .row { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid #edf2ef; font-size: 14px; }
+          .row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid #edf2ef; font-size: 14px; }
           .row:last-child { border-bottom: none; }
           .label { color: #62776d; font-weight: 600; min-width: 130px; }
-          .value { color: #0a3d29; font-weight: 600; text-align: right; word-break: break-word; }
-          .message-box { margin-top: 12px; padding: 14px; background: #ffffff; border-radius: 8px; border: 1px solid #e5ece8; font-style: italic; color: #2d3e35; font-size: 13.5px; line-height: 1.5; }
+          .value { color: #0a3d29; font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+          .message-box { margin-top: 12px; padding: 14px; background: #ffffff; border-radius: 8px; border: 1px solid #e5ece8; font-style: italic; color: #2d3e35; font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
           .action-btn { display: inline-block; background: #c99f3b; color: #0a3d29; text-decoration: none; font-weight: 700; padding: 12px 28px; border-radius: 9999px; font-size: 14px; text-align: center; margin: 10px 0; }
           .footer { background: #f4f6f3; padding: 18px 24px; text-align: center; font-size: 12px; color: #7f9389; border-top: 1px solid #e5ebe7; line-height: 1.5; }
         </style>
@@ -1743,43 +1949,45 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
             <p>Admission Enquiry Notification</p>
           </div>
           <div class="content">
-            <p class="intro">${emailSettings.intro || "A parent has submitted a new admission enquiry from the school website. Details are below:"}</p>
+            <p class="intro">${safeIntro}</p>
             <div class="card">
               <div class="row">
                 <span class="label">Parent / Student:</span>
-                <span class="value">${enquiry.name || "N/A"}</span>
+                <span class="value">${safeName}</span>
               </div>
               <div class="row">
                 <span class="label">Applying For Class:</span>
-                <span class="value" style="color: #c99f3b; font-size: 15px;">${enquiry.grade || "Not specified"}</span>
+                <span class="value" style="color: #c99f3b; font-size: 15px;">${safeGrade}</span>
               </div>
               <div class="row">
                 <span class="label">Contact Phone:</span>
-                <span class="value"><a href="tel:${enquiry.phone}" style="color: #0a5f3d; text-decoration: none;">${enquiry.phone || "N/A"}</a></span>
+                <span class="value"><a href="tel:${safePhoneHref}" style="color: #0a5f3d; text-decoration: none;">${safePhone}</a></span>
               </div>
               <div class="row">
                 <span class="label">Email Address:</span>
-                <span class="value"><a href="mailto:${enquiry.email}" style="color: #0a5f3d; text-decoration: none;">${enquiry.email || "N/A"}</a></span>
+                <span class="value"><a href="mailto:${safeEmail}" style="color: #0a5f3d; text-decoration: none;">${safeEmail}</a></span>
               </div>
               <div class="row">
                 <span class="label">Received At:</span>
-                <span class="value" style="font-weight: normal; font-size: 13px; color: #52675d;">${formattedDate}</span>
+                <span class="value" style="font-weight: normal; font-size: 13px; color: #52675d;">${escapeHtml(formattedDate)}</span>
               </div>
               ${
-                enquiry.message
+                safeMsg
                   ? `
                 <div style="margin-top: 14px; font-weight: 600; font-size: 13px; color: #62776d;">Message / Note:</div>
-                <div class="message-box">${enquiry.message}</div>
+                <div class="message-box">${safeMsg}</div>
               `
                   : ""
               }
             </div>
-            <div style="text-align: center;">
-              <a href="tel:${enquiry.phone}" class="action-btn">Call Parent Now (${enquiry.phone || "Phone"})</a>
-            </div>
+            ${
+              safePhoneHref
+                ? `<div style="text-align: center;"><a href="tel:${safePhoneHref}" class="action-btn">Call Parent Now (${safePhone})</a></div>`
+                : ""
+            }
           </div>
           <div class="footer">
-            Junior Darbhanga Premium School, Darbhanga • Mufti Mohallah Rd, Mirzapur, Darbhanga, Bihar 846004<br />
+            Junior DPS Darbhanga • Mufti Mohallah Rd, Mirzapur, Darbhanga, Bihar 846004<br />
             Ph: +91 9470410815 / +91 9430008181
           </div>
         </div>
@@ -1792,9 +2000,28 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
     let adminResendId = "";
     let lastError = "";
 
-    // 1. Try Resend if RESEND_API_KEY is configured
+    // 1. Prefer official Zoho SMTP first (avoids unverified Resend domain 403 logs)
+    const zohoTransporter = getMailTransporter("info") || getMailTransporter("principal");
+    if (zohoTransporter) {
+      try {
+        const zohoResult = await zohoTransporter.sendMail({
+          from: `"Junior DPS Darbhanga" <info@juniordpsdarbhanga.com>`,
+          to: recipients.join(", "),
+          replyTo: enquiry.email || replyTo,
+          subject: subject,
+          html: adminHtml,
+        });
+        sentToAdmin = true;
+        console.log(`[Zoho SMTP] Enquiry notification sent to ${recipients.join(", ")} (Message ID: ${zohoResult.messageId})`);
+      } catch (zErr: any) {
+        console.error("[Zoho SMTP] Failed to dispatch enquiry alert to info email:", zErr);
+        lastError = zErr?.message || "Zoho SMTP dispatch failed";
+      }
+    }
+
+    // 2. Fallback to Resend only if Zoho failed or is not configured AND RESEND_VERIFIED=true
     const apiKey = getResendKey();
-    if (apiKey) {
+    if (!sentToAdmin && apiKey && process.env.RESEND_VERIFIED === "true") {
       try {
         const resend = new Resend(apiKey);
         const adminResult = await resend.emails.send({
@@ -1844,11 +2071,11 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
                     <p>CBSE Affiliated • Est. 2015</p>
                   </div>
                   <div class="content">
-                    <p>Dear <b>${enquiry.name || "Parent"}</b>,</p>
-                    <p>Thank you for reaching out to <b>Junior DPS Darbhanga</b>. We have successfully received your admission enquiry for <b>${enquiry.grade || "the upcoming session"}</b>.</p>
+                    <p>Dear <b>${safeName}</b>,</p>
+                    <p>Thank you for reaching out to <b>Junior DPS Darbhanga</b>. We have successfully received your admission enquiry for <b>${safeGrade}</b>.</p>
                     <div class="card">
                       <b style="color: #0a3d29;">What happens next?</b>
-                      <p style="margin: 6px 0 0; font-size: 13.5px; color: #4a5d53;">Our admissions team will review your details and call you on <b>${enquiry.phone || "your contact number"}</b> to guide you through the admission procedure and schedule a campus visit.</p>
+                      <p style="margin: 6px 0 0; font-size: 13.5px; color: #4a5d53;">Our admissions team will review your details and call you on <b>${safePhone}</b> to guide you through the admission procedure and schedule a campus visit.</p>
                     </div>
                     <p>If you have any urgent queries, please feel free to reach our admissions desk directly:</p>
                     <p style="margin: 4px 0; color: #0a3d29;">📞 <b>+91 9470410815 / +91 9430008181</b></p>
@@ -1886,44 +2113,41 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
       }
     }
 
-    // 2. Direct / fallback delivery via official Zoho SMTP to info@juniordpsdarbhanga.com
-    if (!sentToAdmin) {
-      const zohoTransporter = getMailTransporter("info") || getMailTransporter("principal");
-      if (zohoTransporter) {
-        try {
-          const zohoResult = await zohoTransporter.sendMail({
-            from: `"Junior DPS Darbhanga" <info@juniordpsdarbhanga.com>`,
-            to: recipients.join(", "),
-            replyTo: enquiry.email || replyTo,
-            subject: subject,
-            html: adminHtml,
-          });
-          sentToAdmin = true;
-          console.log(`[Zoho SMTP] Enquiry notification sent to ${recipients.join(", ")} (Message ID: ${zohoResult.messageId})`);
-        } catch (zErr: any) {
-          console.error("[Zoho SMTP] Failed to dispatch enquiry alert to info email:", zErr);
-          if (!lastError) lastError = zErr?.message || "Zoho SMTP dispatch failed";
-        }
-      }
-    }
-
-    if (!sentToAdmin && !apiKey) {
+    if (!sentToAdmin && !zohoTransporter) {
       console.log(`[Email Dispatch] Enquiry notification for ${enquiry.name} (${enquiry.phone}) logged for ${recipients.join(", ")}.`);
     }
 
     return { sent_to_admin: sentToAdmin, sent_to_parent: sentToParent, resend_id: adminResendId, error: sentToAdmin ? undefined : lastError };
   }
 
-  // Enquiries
+  // Enquiries (IP rate-limited, honeypot + form-dwell protected, strict validation)
   apiRouter.post("/enquiries", async (req, res) => {
-    const { name, email, phone, grade, message } = req.body || {};
+    const ip = getClientIp(req);
+    const rate = checkIpRateLimit("enquiries", ip, 5, 15 * 60 * 1000);
+    if (!rate.allowed) {
+      return res.status(429).json({
+        detail: `Too many enquiry submissions. Please wait ${Math.ceil(rate.retryAfterSec / 60)} minutes before trying again.`,
+      });
+    }
+
+    const validation = validateEnquiryPayload(req.body || {});
+    if (validation.honeypot) {
+      await auditLog("enquiry.bot_honeypot_blocked", "bot", req, { ip });
+      return res.json({ ok: true, id: "filtered" });
+    }
+    if (!validation.ok || !validation.clean) {
+      await auditLog("enquiry.validation_rejected", "public", req, { ip, reason: validation.error });
+      return res.status(400).json({ detail: validation.error || "Invalid enquiry input." });
+    }
+
+    const { name, email, phone, grade, message } = validation.clean;
     const enquiry: Enquiry = {
       id: Math.random().toString(36).substring(2) + Date.now().toString(36),
-      name: name || "",
-      email: email || "",
-      phone: phone || "",
-      grade: grade || "",
-      message: message || "",
+      name,
+      email,
+      phone,
+      grade,
+      message,
       status: "new",
       created_at: new Date().toISOString(),
     };
@@ -1940,9 +2164,8 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
 
     auditLog("enquiry.created", enquiry.email || "public", req, { id: enquiry.id, name: enquiry.name, grade: enquiry.grade });
 
-    // Send email notification asynchronously via Resend
     sendAdmissionEnquiryEmail(enquiry, false).catch((err) => {
-      console.error("[Resend] Background email error:", err);
+      console.error("[Email] Background dispatch error:", err);
     });
 
     res.json(enquiry);
@@ -2048,14 +2271,17 @@ apiRouter.post("/admin/2fa/disable", requireAdmin, async (req, res) => {
   // REAL MAILBOX HUB & INBOUND WEBHOOK (Approach A)
   // ==========================================
 
-  // Public Inbound Email Webhook (Called by Cloudflare Email Worker, SendGrid Inbound Parse, etc.)
+  // Public Inbound Email Webhook (Fail-closed + timing-safe secret verification)
   apiRouter.post("/webhooks/inbound-email", async (req, res) => {
-    const secret = process.env.INBOUND_WEBHOOK_SECRET;
-    if (secret) {
-      const providedSecret = req.headers["x-webhook-secret"] || req.query.secret;
-      if (providedSecret !== secret) {
-        return res.status(401).json({ error: "Invalid webhook secret" });
-      }
+    const secret = (process.env.INBOUND_WEBHOOK_SECRET || "").trim();
+    if (!secret) {
+      return res.status(503).json({ error: "Inbound webhook secret not configured" });
+    }
+    const providedRaw = String(req.headers["x-webhook-secret"] || req.query.secret || "").trim();
+    const expectedBuf = Buffer.from(secret);
+    const providedBuf = Buffer.from(providedRaw);
+    if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+      return res.status(401).json({ error: "Invalid webhook secret" });
     }
 
     try {

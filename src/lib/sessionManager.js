@@ -87,8 +87,9 @@ export function initAdminSession(token, username = "") {
   if (typeof window === "undefined") return;
   const now = Date.now();
   lastWriteTime = now;
+  // Rely on HttpOnly cookie for JWT storage; keep only a non-secret presence marker for UI idle timer
   if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(TOKEN_KEY, "http-only-cookie");
   }
   if (username) {
     localStorage.setItem(ADMIN_USER_KEY, username);

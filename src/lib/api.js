@@ -27,7 +27,7 @@ api.interceptors.request.use((config) => {
     }
 
     const token = localStorage.getItem(TOKEN_KEY);
-    if (token) {
+    if (token && token !== "http-only-cookie") {
       config.headers = config.headers || {};
       config.headers.Authorization = `Bearer ${token}`;
     }
