@@ -203,7 +203,7 @@ jobs:
               "    env_file:" \
               "      - .env" \
               "    ports:" \
-              "      - \"127.0.0.1:3000:3000\"" \
+              "      - \"172.17.0.1:3000:3000\"" \
               "    depends_on:" \
               "      mongodb:" \
               "        condition: service_healthy" \
@@ -241,7 +241,7 @@ jobs:
             echo "=== WAITING AND VERIFYING CONTAINER HEALTH ==="
             for i in 1 2 3 4 5 6; do
               sleep 2
-              HEALTH=$(curl -s http://127.0.0.1:3000/api/health || true)
+              HEALTH=$(curl -s http://172.17.0.1:3000/api/health || true)
               if echo "$HEALTH" | grep -q '"status":"ok"'; then
                 echo "✓ SUCCESS: New application container running cleanly! Response: $HEALTH"
                 break
@@ -308,7 +308,7 @@ jobs:
                   'limit_req_zone $binary_remote_addr zone=jdps_enquiry_limit:10m rate=10r/m;' \
                   '' \
                   'upstream jdps_upstream {' \
-                  '    server 127.0.0.1:3000;' \
+                  '    server 172.17.0.1:3000;' \
                   '    keepalive 32;' \
                   '}' \
                   '' \
@@ -387,11 +387,11 @@ jobs:
                   '        client_max_body_size 25M;' \
                   '    }' \
                   '}' > /etc/nginx/sites-available/juniordps
-                nginx -t && (systemctl restart nginx 2>/dev/null || systemctl start nginx 2>/dev/null || (pkill -9 nginx 2>/dev/null; nginx))
+                nginx -t && (nginx -s reload 2>/dev/null || systemctl restart nginx 2>/dev/null || nginx)
                 echo "✓ SSL Certificate successfully installed and Nginx reloaded for HTTPS!"
               else
                 # Fallback start if cert failed
-                nginx -t && (systemctl restart nginx 2>/dev/null || systemctl start nginx 2>/dev/null || (pkill -9 nginx 2>/dev/null; nginx))
+                nginx -t && (nginx -s reload 2>/dev/null || systemctl restart nginx 2>/dev/null || nginx)
               fi
             else
               echo "DNS for domain(s) has not yet propagated to 5.175.216.125. Starting Nginx on HTTP..."
@@ -403,6 +403,6 @@ jobs:
 
             echo "=== TESTING NGINX AND UPSTREAM ==="
             sleep 3
-            curl -I http://127.0.0.1:3000 || true
-            curl -I https://juniordpsdarbhanga.com || true
+            curl -I http://172.17.0.1:3000/api/health || true
+            curl -I https://juniordpsdarbhanga.com/api/health || true
 
